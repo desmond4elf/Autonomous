@@ -1,0 +1,56 @@
+{
+  "name": "autonomous",
+  "productName": "Autonomous",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Autonomous desktop agent",
+  "author": "MeshRuby",
+  "main": ".vite/build/main.cjs",
+  "scripts": {
+    "start": "electron-forge start",
+    "package": "electron-forge package",
+    "make": "electron-forge make",
+    "installer": "electron-forge package && node scripts/build-installer.cjs",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "better-sqlite3": "^13.2.0",
+    "drizzle-orm": "^0.45.4",
+    "lodash-es": "^4.17.21",
+    "lucide-react": "^1.91.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "react-markdown": "^9.0.1",
+    "three": "^0.187.0",
+    "zustand": "^5.0.3",
+    "i18next": "^27.2.12",
+    "react-i18next": "^18.0.3"
+  },
+  "devDependencies": {
+    "@electron-forge/cli": "^8.0.1",
+    "@electron-forge/maker-squirrel": "^8.0.1",
+    "@electron-forge/maker-zip": "^8.0.1",
+    "@electron-forge/plugin-vite": "^8.0.1",
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/lodash-es": "^4.17.12",
+    "@types/react": "^19.0.10",
+    "@types/react-dom": "^19.0.4",
+    "@types/three": "^0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "autoprefixer": "^10.4.21",
+    "electron": "^35.0.0",
+    "postcss": "^8.5.3",
+    "tailwindcss": "^3.4.17",
+    "typescript": "~5.8.2",
+    "vite": "^6.2.4",
+    "@electron-forge/maker-dmg": "^8.0.1",
+    "@electron-forge/maker-deb": "^8.0.1",
+    "@electron-forge/maker-rpm": "^8.0.1"
+  },
+  "dependenciesMeta": {
+    "better-sqlite3": {
+      "built": false
+    }
+  },
+  "packageManager": "yarn@4.19.0"
+}

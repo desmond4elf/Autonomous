@@ -1,0 +1,122 @@
+name: Release
+
+# Builds the installers on Windows, macOS (Apple silicon and Intel) and Linux, then publishes them
+# to a GitHub Release. Runs on every push to main (docs-only changes are skipped) or by hand.
+# The release tag is v<version> from package.json; bump the version to publish a new release,
+# otherwise the existing release for that version gets its files replaced.
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - '**.md'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+
+jobs:
+  build:
+    name: Build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: windows-x64, os: windows-latest }
+          - { name: macos-arm64, os: macos-latest }
+          # Intel Mac build. macos-13 was retired by GitHub; macos-15-intel is its replacement.
+          - { name: macos-x64, os: macos-15-intel }
+          # ubuntu-22.04 (rpm 4.17): electron-installer-redhat breaks on rpm 4.19+ (cp: cannot stat 'usr/*').
+          - { name: linux-x64, os: ubuntu-22.04 }
+    steps:
+      - uses: actions/checkout@v7
+
+
+      # Node first, then corepack on that Node, so `yarn` is Yarn 4 from the packageManager field.
+      # (setup-node's yarn cache would call the runner's global Yarn 1 before corepack is enabled.)
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          # v5 auto-enables a yarn cache from packageManager and calls global Yarn 1 before corepack.
+          package-manager-cache: false
+
+      - name: Enable corepack (Yarn 4)
+        shell: bash
+        run: |
+          corepack enable
+          yarn --version
+
+      # better-sqlite3 ships N-API prebuilds for every platform below, so no compiler or node-gyp is needed.
+      - name: Install dependencies
+        run: yarn install --immutable
+
+
+      - name: Install Linux packaging tools (deb and rpm)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y rpm fakeroot dpkg
+
+      - name: Install Inno Setup if the runner does not have it
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+
+      - name: Make (Squirrel / zip+dmg / deb+rpm+zip)
+        run: yarn make
+        # macOS is unsigned by default. To sign and notarize, add these repository secrets, set
+        # osxSign / osxNotarize in forge.config.ts, and uncomment the variables:
+        # env:
+        #   APPLE_ID: ${{ secrets.APPLE_ID }}
+        #   APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        #   APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        #   CSC_LINK: ${{ secrets.CSC_LINK }}                  # base64 .p12 Developer ID certificate
+        #   CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+
+      - name: Build the Inno Setup installer
+        if: runner.os == 'Windows'
+        run: yarn installer
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: autonomous-${{ matrix.name }}
+          path: |
+            out/make/**
+            out/installer/*.exe
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Read version from package.json
+        id: version
+        run: echo "tag=v$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          overwrite_files: true
+          generate_release_notes: true
+          prerelease: ${{ contains(steps.version.outputs.tag, '-') }}
+          files: |
+            artifacts/**/*.exe
+            artifacts/**/*.nupkg
+            artifacts/**/RELEASES
+            artifacts/**/*.dmg
+            artifacts/**/*.zip
+            artifacts/**/*.deb
+            artifacts/**/*.rpm
