@@ -1,0 +1,200 @@
+name: Release
+
+# Builds the installers on Windows, macOS (Apple silicon and Intel) and Linux, then publishes them
+# to a GitHub Release. Runs on every push to main (docs-only changes are skipped) or by hand.
+# The release tag is v<version> from package.json; bump the version to publish a new release,
+# otherwise the existing release for that version gets its files replaced.
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - '**.md'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+
+jobs:
+  build:
+    name: Build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: windows-x64, os: windows-latest }
+          - { name: macos-arm64, os: macos-latest }
+          # Intel Mac build. macos-13 was retired by GitHub; macos-15-intel is its replacement.
+          - { name: macos-x64, os: macos-15-intel }
+          # ubuntu-22.04 (rpm 4.17): electron-installer-redhat breaks on rpm 4.19+ (cp: cannot stat 'usr/*').
+          - { name: linux-x64, os: ubuntu-22.04 }
+    steps:
+      - uses: actions/checkout@v7
+
+
+      # Node first, then corepack on that Node, so `yarn` is Yarn 4 from the packageManager field.
+      # (setup-node's yarn cache would call the runner's global Yarn 1 before corepack is enabled.)
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          # v5 auto-enables a yarn cache from packageManager and calls global Yarn 1 before corepack.
+          package-manager-cache: false
+
+      - name: Enable corepack (Yarn 4)
+        shell: bash
+        run: |
+          corepack enable
+          yarn --version
+
+      # better-sqlite3 ships N-API prebuilds for every platform below, so no compiler or node-gyp is needed.
+      - name: Install dependencies
+        run: yarn install --immutable
+
+
+      - name: Install Linux packaging tools (deb and rpm)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y rpm fakeroot dpkg
+
+      - name: Install Inno Setup if the runner does not have it
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+
+      - name: Make (Squirrel / zip+dmg / deb+rpm+zip)
+        run: yarn make
+        # macOS is unsigned by default. To sign and notarize, add these repository secrets, set
+        # osxSign / osxNotarize in forge.config.ts, and uncomment the variables:
+        # env:
+        #   APPLE_ID: ${{ secrets.APPLE_ID }}
+        #   APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        #   APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        #   CSC_LINK: ${{ secrets.CSC_LINK }}                  # base64 .p12 Developer ID certificate
+        #   CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+
+      - name: Build the Inno Setup installer
+        if: runner.os == 'Windows'
+        run: yarn installer
+
+      # Windows code signing with SignPath Foundation. Runs only once the SignPath secret and variable
+      # are configured; otherwise these steps are skipped and the unsigned installers are published as before.
+      - name: Check SignPath configuration
+        id: signpath-check
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+        run: |
+          $enabled = -not [string]::IsNullOrWhiteSpace($env:SIGNPATH_API_TOKEN) -and -not [string]::IsNullOrWhiteSpace($env:SIGNPATH_ORGANIZATION_ID)
+          "enabled=$($enabled.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Collect unsigned Windows installers for signing
+        if: runner.os == 'Windows' && steps.signpath-check.outputs.enabled == 'true'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force unsigned-win | Out-Null
+          # Only the installers: Inno Setup (out/installer) and Squirrel Setup (out/make/squirrel.windows).
+          Get-ChildItem -Path out -Recurse -Filter *.exe |
+            Where-Object { $_.Name -eq 'Autonomous-Windows-Setup.exe' -or $_.Name -eq 'Autonomous-Windows-Squirrel-Setup.exe' } |
+            Copy-Item -Destination unsigned-win
+          Get-ChildItem unsigned-win | Select-Object Name, Length
+
+      - name: Upload unsigned Windows installers for signing
+        id: upload-unsigned-win
+        if: runner.os == 'Windows' && steps.signpath-check.outputs.enabled == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: unsigned-windows-installers
+          path: unsigned-win/*.exe
+          if-no-files-found: error
+
+      - name: Sign Windows installers with SignPath
+        if: runner.os == 'Windows' && steps.signpath-check.outputs.enabled == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'autonomous' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          github-artifact-id: ${{ steps.upload-unsigned-win.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed-win
+
+      - name: Replace unsigned Windows installers with the signed ones
+        if: runner.os == 'Windows' && steps.signpath-check.outputs.enabled == 'true'
+        shell: pwsh
+        run: |
+          $signed = Get-ChildItem -Path signed-win -Recurse -Filter *.exe
+          if (-not $signed) { throw 'SignPath returned no signed .exe files.' }
+          foreach ($file in $signed) {
+            $targets = Get-ChildItem -Path out -Recurse -Filter $file.Name
+            if (-not $targets) { throw "No built installer named $($file.Name) to replace." }
+            foreach ($target in $targets) {
+              Copy-Item -Force $file.FullName $target.FullName
+              Write-Host "Replaced $($target.FullName) with the signed file."
+            }
+          }
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: autonomous-${{ matrix.name }}
+          path: |
+            out/make/**
+            out/installer/*.exe
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Read version from package.json
+        id: version
+        run: echo "tag=v$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Normalize release asset filenames
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-files
+          copy_one() {
+            local src="$1" dst="$2"
+            if [ -n "$src" ] && [ -f "$src" ]; then
+              cp "$src" "release-files/$dst"
+            fi
+          }
+          copy_one "$(find artifacts -type f -name 'Autonomous-Windows-Setup.exe' | head -n1)" "Autonomous-Windows-Setup.exe"
+          copy_one "$(find artifacts -type f -name 'Autonomous-Windows-Squirrel-Setup.exe' | head -n1)" "Autonomous-Windows-Squirrel-Setup.exe"
+          copy_one "$(find artifacts -type f -name 'Autonomous-macOS-arm64.dmg' | head -n1)" "Autonomous-macOS-arm64.dmg"
+          copy_one "$(find artifacts -type f -name 'Autonomous-macOS-x64.dmg' | head -n1)" "Autonomous-macOS-x64.dmg"
+          copy_one "$(find artifacts -type f -name '*-darwin-arm64-*.zip' | head -n1)" "Autonomous-macOS-arm64.zip"
+          copy_one "$(find artifacts -type f -name '*-darwin-x64-*.zip' | head -n1)" "Autonomous-macOS-x64.zip"
+          copy_one "$(find artifacts -type f -name '*-linux-x64-*.zip' | head -n1)" "Autonomous-Linux-x64.zip"
+          copy_one "$(find artifacts -type f -name '*.deb' | head -n1)" "Autonomous-Linux-x64.deb"
+          copy_one "$(find artifacts -type f -name '*.rpm' | head -n1)" "Autonomous-Linux-x64.rpm"
+          find artifacts -type f \( -name '*.nupkg' -o -name 'RELEASES' \) -exec cp {} release-files/ \;
+          ls -lh release-files
+
+      - uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          overwrite_files: true
+          generate_release_notes: true
+          prerelease: ${{ contains(steps.version.outputs.tag, '-') }}
+          files: |
+            release-files/*
