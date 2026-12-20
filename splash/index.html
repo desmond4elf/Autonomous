@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <meta charset="UTF-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: blob:" />
+    <title></title>
+    <style>
+      html, body { margin: 0; width: 100%; height: 100%; background: transparent; overflow: hidden; }
+      canvas { display: block; width: 100%; height: 100%; background: transparent; opacity: 0; transition: opacity .25s ease-out; }
+      canvas.ready { opacity: 1; }
+      /* Fallback only if WebGL is unavailable: the plain logo, as before. */
+      img.fallback { position: absolute; left: 50%; top: 50%; width: 128px; height: 128px; margin: -64px 0 0 -64px; }
+    </style>
+  </head>
+  <body>
+    <script>
+      (function(){var l=new URLSearchParams(location.search).get('lang')==='fa'?'fa':'en';document.documentElement.lang=l;document.documentElement.dir=l==='fa'?'rtl':'ltr';})();
+    </script>
+    <script type="module" src="./splash.ts"></script>
+  </body>
+</html>
