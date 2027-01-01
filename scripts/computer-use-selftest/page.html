@@ -1,0 +1,48 @@
+<!doctype html><html><head><meta charset="utf-8"><title>Self-test browser</title>
+<style>
+html,body{margin:0;padding:0;font:16px sans-serif;background:#fff}
+#input,#text{box-sizing:border-box;position:absolute;left:20px;width:320px}
+#input{top:20px;height:40px}#text{top:75px;height:90px}
+#button{position:absolute;left:20px;top:180px;width:150px;height:40px}
+#checkwrap{position:absolute;left:190px;top:190px}
+#pad{position:absolute;left:370px;top:20px;width:230px;height:130px;background:#bcd;user-select:none}
+#drop{position:absolute;left:370px;top:180px;width:230px;height:90px;background:#bdc}
+#scroll{position:absolute;left:20px;top:290px;width:580px;height:200px;overflow:scroll;background:#fee}
+#inner{width:3000px;height:3000px}
+</style></head><body>
+<input id="input" aria-label="Web input"><textarea id="text" aria-label="Web multiline"></textarea>
+<button id="button">Web button</button><label id="checkwrap"><input type="checkbox" id="check">Web checkbox</label>
+<select id="select" aria-label="Web select" style="position:absolute;left:620px;top:20px"><option>One</option><option>Two</option></select>
+<div id="pad" draggable="true">Web pad / drag</div><div id="drop">Web drop</div>
+<div id="scroll"><div id="inner">Scrollable web content</div></div>
+<script>
+const events=[];
+const el=id=>document.getElementById(id);
+function report(){
+ const ids=['input','text','button','check','pad','drop','scroll'];
+ const pos={};
+ for(const id of ids){const r=el(id).getBoundingClientRect();pos[id]=[r.left+r.width/2,r.top+r.height/2];}
+ const state={input:el('input').value,text:el('text').value,check:el('check').checked,events,
+ x:el('scroll').scrollLeft,y:el('scroll').scrollTop,pos,dpr:window.devicePixelRatio,
+ screenX:window.screenX,screenY:window.screenY,outerWidth:window.outerWidth,outerHeight:window.outerHeight,
+ innerWidth:window.innerWidth,innerHeight:window.innerHeight,focus:document.hasFocus()};
+ fetch('/state',{method:'POST',body:JSON.stringify(state)}).catch(()=>{});
+}
+function log(e){events.push(e);report();}
+el('button').addEventListener('click',()=>log('button'));
+el('check').addEventListener('change',()=>log('check'));
+for(const type of ['mousedown','mouseup','dblclick','contextmenu']){
+ el('pad').addEventListener(type,e=>{if(type==='contextmenu')e.preventDefault();log(type+'-'+e.button);});
+}
+el('pad').addEventListener('dragstart',e=>{e.dataTransfer.setData('text/plain','selftest');log('dragstart');});
+el('drop').addEventListener('dragover',e=>e.preventDefault());
+el('drop').addEventListener('drop',e=>{e.preventDefault();log('drop');});
+document.addEventListener('keydown',e=>{if(e.ctrlKey&&e.shiftKey&&e.key==='F8')log('combo');});
+document.addEventListener('input',report);
+el('scroll').addEventListener('scroll',report);
+fetch('/events').catch(()=>{});
+setInterval(()=>{fetch('/poll').then(r=>r.json()).then(c=>{
+ if(c.clear){el('input').value='';el('text').value='';events.length=0;el('scroll').scrollLeft=0;el('scroll').scrollTop=0;}
+ report();
+});},150);
+</script></body></html>

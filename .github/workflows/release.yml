@@ -1,0 +1,349 @@
+name: Release
+
+# Builds the installers on Windows, macOS (Apple silicon and Intel) and Linux, then publishes them
+# to a GitHub Release. Runs on every push to main (docs-only changes are skipped), on pushed v* tags, or by hand.
+# The release tag is v<version> from package.json; bump the version to publish a new release,
+# otherwise the existing release for that version gets its files replaced.
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+    # GitHub applies path filters to branch pushes and ignores them for tag pushes.
+    paths-ignore:
+      - '**.md'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: read
+
+
+jobs:
+  build:
+    name: Build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: windows-x64, os: windows-latest }
+          - { name: macos-arm64, os: macos-latest }
+          # Intel Mac build. macos-13 was retired by GitHub; macos-15-intel is its replacement.
+          - { name: macos-x64, os: macos-15-intel }
+          # ubuntu-22.04 (rpm 4.17): electron-installer-redhat breaks on rpm 4.19+ (cp: cannot stat 'usr/*').
+          - { name: linux-x64, os: ubuntu-22.04 }
+    steps:
+      - uses: actions/checkout@v7
+
+
+      # Node first, then corepack on that Node, so `yarn` is Yarn 4 from the packageManager field.
+      # (setup-node's yarn cache would call the runner's global Yarn 1 before corepack is enabled.)
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          # v5 auto-enables a yarn cache from packageManager and calls global Yarn 1 before corepack.
+          package-manager-cache: false
+
+      - name: Enable corepack (Yarn 4)
+        shell: bash
+        run: |
+          corepack enable
+          yarn --version
+
+      # better-sqlite3 ships N-API prebuilds for every platform below, so no compiler or node-gyp is needed.
+      - name: Install dependencies
+        run: yarn install --immutable
+
+
+      - name: Install Linux packaging tools (deb and rpm)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y rpm fakeroot dpkg
+
+      - name: Install Inno Setup if the runner does not have it
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+
+      # macOS: all five Apple secrets enable Developer ID signing and notarization.
+      # Without them the app is ad-hoc signed. A partial set fails instead of silently falling back.
+      - name: Check Apple signing configuration
+        id: apple-check
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          missing=()
+          total=0
+          for name in APPLE_CERTIFICATE_P12 APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID; do
+            total=$((total + 1))
+            if [ -z "${!name:-}" ]; then missing+=("$name"); fi
+          done
+          if [ "${#missing[@]}" -eq "$total" ]; then
+            echo "No Apple signing secrets configured; using ad-hoc signing."
+            echo "mode=adhoc" >> "$GITHUB_OUTPUT"
+          elif [ "${#missing[@]}" -eq 0 ]; then
+            echo "All Apple signing secrets are configured; using Developer ID signing and notarization."
+            echo "mode=developer-id" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Incomplete Apple signing configuration. Missing secrets: ${missing[*]}"
+            exit 1
+          fi
+
+      - name: Import Apple certificate into a temporary keychain
+        if: runner.os == 'macOS' && steps.apple-check.outputs.mode == 'developer-id'
+        shell: bash
+        env:
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          umask 077
+          keychain="$RUNNER_TEMP/autonomous-signing.keychain-db"
+          p12="$RUNNER_TEMP/autonomous-signing.p12"
+          password="$(uuidgen)-$(uuidgen)"
+          echo "::add-mask::$password"
+          trap 'rm -f "$p12"' EXIT
+
+          security list-keychains -d user > "$RUNNER_TEMP/autonomous-original-keychains.txt"
+          node -e 'const fs=require("fs");const s=process.env.APPLE_CERTIFICATE_P12.replace(/\s/g,"");if(!s||!/^[A-Za-z0-9+/]+={0,2}$/.test(s)){console.error("APPLE_CERTIFICATE_P12 is not valid base64");process.exit(1)}fs.writeFileSync(process.argv[1],Buffer.from(s,"base64"),{mode:0o600});' "$p12"
+
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$p12" -k "$keychain" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+
+          # Developer ID certificates need Apple's intermediate certificate. Add it if the exported
+          # .p12 did not include it.
+          for cert in DeveloperIDCA DeveloperIDG2CA; do
+            if curl -fsSL --retry 3 "https://www.apple.com/certificateauthority/$cert.cer" -o "$RUNNER_TEMP/$cert.cer"; then
+              security import "$RUNNER_TEMP/$cert.cer" -k "$keychain" >/dev/null 2>&1 || true
+              rm -f "$RUNNER_TEMP/$cert.cer"
+            else
+              echo "warning: could not download Apple intermediate certificate $cert"
+            fi
+          done
+
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" >/dev/null
+
+          keychains=("$keychain")
+          while IFS= read -r line; do
+            if [ -n "$line" ]; then keychains+=("$line"); fi
+          done < <(sed -E 's/^[[:space:]]*//; s/"//g' "$RUNNER_TEMP/autonomous-original-keychains.txt")
+          security list-keychains -d user -s "${keychains[@]}"
+
+          identity="$(security find-identity -v -p codesigning "$keychain" | grep -F '"Developer ID Application:' | grep -F "($APPLE_TEAM_ID)" | awk 'NR==1{print $2}' || true)"
+          if [ -z "$identity" ]; then
+            security find-identity -p codesigning "$keychain" || true
+            echo "::error::The certificate is not a valid Developer ID Application certificate for APPLE_TEAM_ID."
+            exit 1
+          fi
+          {
+            echo "MAC_SIGNING_KEYCHAIN=$keychain"
+            echo "MAC_SIGNING_IDENTITY=$identity"
+          } >> "$GITHUB_ENV"
+
+      - name: Select macOS signing mode
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          MODE: ${{ steps.apple-check.outputs.mode }}
+        run: |
+          set -euo pipefail
+          case "$MODE" in
+            adhoc|developer-id) echo "AUTONOMOUS_MAC_SIGNING=$MODE" >> "$GITHUB_ENV" ;;
+            *) echo "::error::Unknown macOS signing mode: $MODE"; exit 1 ;;
+          esac
+
+      - name: Make (Squirrel / zip+dmg / deb+rpm+zip)
+        run: yarn make
+        env:
+          # The Forge postPackage hook signs (and, with Developer ID, notarizes and staples) the macOS app
+          # before the DMG and ZIP are created.
+          APPLE_ID: ${{ runner.os == 'macOS' && steps.apple-check.outputs.mode == 'developer-id' && secrets.APPLE_ID || '' }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ runner.os == 'macOS' && steps.apple-check.outputs.mode == 'developer-id' && secrets.APPLE_APP_SPECIFIC_PASSWORD || '' }}
+          APPLE_TEAM_ID: ${{ runner.os == 'macOS' && steps.apple-check.outputs.mode == 'developer-id' && secrets.APPLE_TEAM_ID || '' }}
+
+      - name: Finish and verify macOS DMG and ZIP
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          APPLE_ID: ${{ steps.apple-check.outputs.mode == 'developer-id' && secrets.APPLE_ID || '' }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ steps.apple-check.outputs.mode == 'developer-id' && secrets.APPLE_APP_SPECIFIC_PASSWORD || '' }}
+          APPLE_TEAM_ID: ${{ steps.apple-check.outputs.mode == 'developer-id' && secrets.APPLE_TEAM_ID || '' }}
+        run: |
+          set -euo pipefail
+          arch="$(node -p process.arch)"
+          bash scripts/mac-sign.sh finish "out/Autonomous-darwin-$arch/Autonomous.app" "$arch"
+
+      - name: Remove temporary Apple keychain
+        if: always() && runner.os == 'macOS'
+        shell: bash
+        continue-on-error: true
+        run: |
+          keychain="$RUNNER_TEMP/autonomous-signing.keychain-db"
+          if [ -f "$RUNNER_TEMP/autonomous-original-keychains.txt" ]; then
+            keychains=()
+            while IFS= read -r line; do
+              if [ -n "$line" ]; then keychains+=("$line"); fi
+            done < <(sed -E 's/^[[:space:]]*//; s/"//g' "$RUNNER_TEMP/autonomous-original-keychains.txt")
+            if [ "${#keychains[@]}" -gt 0 ]; then security list-keychains -d user -s "${keychains[@]}"; fi
+          fi
+          if [ -f "$keychain" ]; then security delete-keychain "$keychain"; fi
+          rm -f "$RUNNER_TEMP/autonomous-signing.p12" "$RUNNER_TEMP/autonomous-original-keychains.txt"
+
+      - name: Build the Inno Setup installer
+        if: runner.os == 'Windows'
+        run: yarn installer
+
+      # Windows code signing with SignPath Foundation. Runs only once the SignPath secret and variable
+      # are configured; otherwise these steps are skipped and the unsigned installers are published as before.
+      - name: Check SignPath configuration
+        id: signpath-check
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+        run: |
+          $enabled = -not [string]::IsNullOrWhiteSpace($env:SIGNPATH_API_TOKEN) -and -not [string]::IsNullOrWhiteSpace($env:SIGNPATH_ORGANIZATION_ID)
+          "enabled=$($enabled.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Collect unsigned Windows installers for signing
+        if: runner.os == 'Windows' && steps.signpath-check.outputs.enabled == 'true'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force unsigned-win | Out-Null
+          # Only the installers: Inno Setup (out/installer) and Squirrel Setup (out/make/squirrel.windows).
+          Get-ChildItem -Path out -Recurse -Filter *.exe |
+            Where-Object { $_.Name -eq 'Autonomous-Windows-Setup.exe' -or $_.Name -eq 'Autonomous-Windows-Squirrel-Setup.exe' } |
+            Copy-Item -Destination unsigned-win
+          Get-ChildItem unsigned-win | Select-Object Name, Length
+
+      - name: Upload unsigned Windows installers for signing
+        id: upload-unsigned-win
+        if: runner.os == 'Windows' && steps.signpath-check.outputs.enabled == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: unsigned-windows-installers
+          path: unsigned-win/*.exe
+          if-no-files-found: error
+
+      - name: Sign Windows installers with SignPath
+        if: runner.os == 'Windows' && steps.signpath-check.outputs.enabled == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'autonomous' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          github-artifact-id: ${{ steps.upload-unsigned-win.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed-win
+
+      - name: Replace unsigned Windows installers with the signed ones
+        if: runner.os == 'Windows' && steps.signpath-check.outputs.enabled == 'true'
+        shell: pwsh
+        run: |
+          $signed = Get-ChildItem -Path signed-win -Recurse -Filter *.exe
+          if (-not $signed) { throw 'SignPath returned no signed .exe files.' }
+          foreach ($file in $signed) {
+            $targets = Get-ChildItem -Path out -Recurse -Filter $file.Name
+            if (-not $targets) { throw "No built installer named $($file.Name) to replace." }
+            foreach ($target in $targets) {
+              Copy-Item -Force $file.FullName $target.FullName
+              Write-Host "Replaced $($target.FullName) with the signed file."
+            }
+          }
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: autonomous-${{ matrix.name }}
+          path: |
+            out/make/**
+            out/installer/*.exe
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: build
+    runs-on: ubuntu-latest
+    # Serialize publishing when a branch push and a tag push run together.
+    concurrency:
+      group: autonomous-release-publish
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Read version from package.json
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="v$(node -p "require('./package.json').version")"
+          if [ "$GITHUB_REF_TYPE" = "tag" ] && [ "$GITHUB_REF_NAME" != "$tag" ]; then
+            echo "::error::Pushed tag $GITHUB_REF_NAME does not match package.json version ($tag)."
+            exit 1
+          fi
+          existing="$(git ls-remote --tags origin "refs/tags/$tag")"
+          if [ -n "$existing" ]; then
+            echo "Using existing tag $tag; publishing will create or update its release."
+          else
+            echo "Tag $tag does not exist yet; publishing will create it."
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Normalize release asset filenames
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-files
+          copy_one() {
+            local src="$1" dst="$2"
+            if [ -n "$src" ] && [ -f "$src" ]; then
+              cp "$src" "release-files/$dst"
+            fi
+          }
+          copy_one "$(find artifacts -type f -name 'Autonomous-Windows-Setup.exe' | head -n1)" "Autonomous-Windows-Setup.exe"
+          # Older installed versions look for the versioned installer name.
+          # Copy the normalized installer, which is already signed when SignPath is enabled.
+          VERSION="$(node -p "require('./package.json').version")"
+          copy_one "release-files/Autonomous-Windows-Setup.exe" "Autonomous-Setup-$VERSION.exe"
+          copy_one "$(find artifacts -type f -name 'Autonomous-Windows-Squirrel-Setup.exe' | head -n1)" "Autonomous-Windows-Squirrel-Setup.exe"
+          copy_one "$(find artifacts -type f -name 'Autonomous-macOS-arm64.dmg' | head -n1)" "Autonomous-macOS-arm64.dmg"
+          copy_one "$(find artifacts -type f -name 'Autonomous-macOS-x64.dmg' | head -n1)" "Autonomous-macOS-x64.dmg"
+          copy_one "$(find artifacts -type f -name '*-darwin-arm64-*.zip' | head -n1)" "Autonomous-macOS-arm64.zip"
+          copy_one "$(find artifacts -type f -name '*-darwin-x64-*.zip' | head -n1)" "Autonomous-macOS-x64.zip"
+          copy_one "$(find artifacts -type f -name '*-linux-x64-*.zip' | head -n1)" "Autonomous-Linux-x64.zip"
+          copy_one "$(find artifacts -type f -name '*.deb' | head -n1)" "Autonomous-Linux-x64.deb"
+          copy_one "$(find artifacts -type f -name '*.rpm' | head -n1)" "Autonomous-Linux-x64.rpm"
+          find artifacts -type f \( -name '*.nupkg' -o -name 'RELEASES' \) -exec cp {} release-files/ \;
+          ls -lh release-files
+
+      - uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          overwrite_files: true
+          generate_release_notes: true
+          prerelease: ${{ contains(steps.version.outputs.tag, '-') }}
+          files: |
+            release-files/*

@@ -1,0 +1,11 @@
+# Privacy
+
+Autonomous runs locally on your computer.
+
+- **Local storage.** Chats and settings are stored in the app's per-user data folder (`autonomous.db` and a few JSON files). API keys are stored encrypted with the operating system's keychain.
+- **No telemetry.** Autonomous does not send telemetry, analytics or usage data to the developers.
+- **Network connections.** Autonomous only connects to:
+  - the AI provider endpoint you configure in Settings, to send your chat requests;
+  - GitHub Releases, to check for and download updates (this can be turned off in Settings > Updates).
+
+Nothing else is sent anywhere unless you, or the person installing or operating the app, specifically request it.
